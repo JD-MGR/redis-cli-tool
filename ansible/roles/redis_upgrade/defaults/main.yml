@@ -1,0 +1,3 @@
+target_version: "7.2.6"
+redis_port: 6379
+redis_cluster_node_timeout: 5000

@@ -1,0 +1,42 @@
+{% set masters = [] %}
+{% set replicas = [] %}
+{% for line in cluster_nodes.stdout_lines %}
+{% set parts = line.split(' ') %}
+{% set node_id = parts[0] %}
+{% set addr = parts[1].split('@')[0] %}
+{% set flags = parts[2] %}
+{% set master_link = parts[3] %}
+{% set slots = parts[8:] | join(' ') %}
+{% if 'master' in flags %}
+{% set _ = masters.append({'id': node_id, 'addr': addr, 'slots': slots}) %}
+{% else %}
+{% set _ = replicas.append({'id': node_id, 'addr': addr, 'master_id': master_link}) %}
+{% endif %}
+{% endfor %}
+Cluster State : {{ cluster_info.stdout_lines | select('match','^cluster_state') | first | regex_replace('cluster_state:','') }}
+
+MASTERS
+-------------------------------------------------------------
+{% for m in masters %}
+{% set nf = all_node_facts | selectattr('id', 'equalto', m.id) | first %}
+{{ m.addr }}
+Role        : master
+Version     : {{ nf.version }}
+Slots       : {{ m.slots }}
+Keys        : {{ nf.key_count }}
+Memory      : {{ nf.memory }}
+
+{% endfor %}
+REPLICAS
+-------------------------------------------------------------
+{% for r in replicas %}
+{% set nf = all_node_facts | selectattr('id', 'equalto', r.id) | first %}
+{% set master = masters | selectattr('id', 'equalto', r.master_id) | first %}
+{{ r.addr }}
+Role        : replica
+Version     : {{ nf.version }}
+Replicating : {{ master.addr if master is defined else 'unknown' }}
+Memory      : {{ nf.memory }}
+
+{% endfor %}
+

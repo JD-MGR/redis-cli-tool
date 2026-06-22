@@ -1,0 +1,30 @@
+{% set masters = [] %}
+{% set replicas = [] %}
+{% for line in topology_nodes.stdout_lines %}
+{% set parts = line.split(' ') %}
+{% set addr = parts[1].split('@')[0] %}
+{% set flags = parts[2] %}
+{% set master_link = parts[3] %}
+{% set slots = parts[8:] | join(' ') %}
+{% if 'master' in flags %}
+{% set _ = masters.append({'addr': addr, 'slots': slots, 'id': parts[0]}) %}
+{% else %}
+{% set _ = replicas.append({'addr': addr, 'master_id': master_link}) %}
+{% endif %}
+{% endfor %}
+
+CLUSTER TOPOLOGY
+==============================
+
+MASTERS
+{% for m in masters %}
+{{ m.addr }}  slots: {{ m.slots }}
+{% endfor %}
+REPLICAS
+{% for r in replicas %}
+{% set master = masters | selectattr('id', 'equalto', r.master_id) | first %}
+{{ r.addr }} -> replicating {{ master.addr if master is defined else 'unknown' }}
+{% endfor %}
+
+Cluster State : {{ cluster_status.stdout_lines | select('match','^cluster_state') | first | regex_replace('cluster_state:','') }}
+Slots Covered : {{ cluster_status.stdout_lines | select('match','^cluster_slots_ok') | first | regex_replace('cluster_slots_ok:','') }}/16384

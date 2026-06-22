@@ -1,0 +1,67 @@
+---
+- name: Install and configure Redis on all nodes
+  hosts: redis_cluster
+  become: yes
+  roles:
+    - redis
+
+- name: Verify Redis is running on all nodes
+  hosts: redis_cluster
+  become: yes
+  tasks:
+    - name: Check Redis version
+      command: redis-cli -p 6379 INFO server
+      register: redis_info
+      changed_when: false
+
+    - name: Show Redis version
+      debug:
+        msg: "{{ redis_info.stdout_lines | select('match', '^redis_version') | list }}"
+
+- name: Form the Redis Cluster
+  hosts: redis-node-1
+  become: yes
+  tasks:
+    - name: Check if cluster already formed
+      command: redis-cli -p 6379 cluster info
+      register: cluster_check
+      changed_when: false
+
+    - name: Create cluster with 3 masters and 3 replicas
+      command: >
+        redis-cli --cluster create
+        10.10.0.11:6379 10.10.0.12:6379 10.10.0.13:6379
+        10.10.0.14:6379 10.10.0.15:6379 10.10.0.16:6379
+        --cluster-replicas 1 --cluster-yes
+      register: cluster_create
+      when: "'cluster_known_nodes:1' in cluster_check.stdout"
+      changed_when: "'OK' in cluster_create.stdout"
+
+    - name: Show cluster status
+      command: redis-cli -p 6379 cluster info
+      register: cluster_status
+      changed_when: false
+
+    - name: Display cluster status
+      debug:
+        var: cluster_status.stdout_lines
+
+    - name: Get cluster nodes for topology display
+      command: redis-cli -p 6379 cluster nodes
+      register: topology_nodes
+      changed_when: false
+
+    - name: Render topology report
+      template:
+        src: topology_report.j2
+        dest: /tmp/topology_report.txt
+
+    - name: Fetch topology report
+      fetch:
+        src: /tmp/topology_report.txt
+        dest: /tmp/topology_report.txt
+        flat: yes
+
+    - name: Display topology report
+      debug:
+        msg: "{{ lookup('file', '/tmp/topology_report.txt').split('\n') }}"

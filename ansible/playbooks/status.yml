@@ -1,0 +1,78 @@
+---
+- name: Gather Redis cluster status
+  hosts: redis_cluster
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: Get cluster info
+      command: redis-cli -p 6379 cluster info
+      register: cluster_info
+      changed_when: false
+
+    - name: Get node role and replication info
+      command: redis-cli -p 6379 info replication
+      register: repl_info
+      changed_when: false
+
+    - name: Get memory usage
+      command: redis-cli -p 6379 info memory
+      register: mem_info
+      changed_when: false
+
+    - name: Get server version
+      command: redis-cli -p 6379 info server
+      register: server_info
+      changed_when: false
+
+    - name: Get cluster nodes (for slot info)
+      command: redis-cli -p 6379 cluster nodes
+      register: cluster_nodes
+      changed_when: false
+      run_once: true
+
+    - name: Get key count
+      command: redis-cli -p 6379 dbsize
+      register: dbsize
+      changed_when: false
+
+    - name: Get own node ID
+      command: redis-cli -p 6379 cluster myid
+      register: my_id
+      changed_when: false
+
+    - name: Build per-node fact dict
+      set_fact:
+        node_fact:
+          host: "{{ ansible_host }}"
+          id: "{{ my_id.stdout }}"
+          version: "{{ server_info.stdout_lines | select('match','^redis_version') | first | regex_replace('redis_version:','') }}"
+          role: "{{ repl_info.stdout_lines | select('match','^role') | first | regex_replace('role:','') }}"
+          key_count: "{{ dbsize.stdout }}"
+          memory: "{{ mem_info.stdout_lines | select('match','^used_memory_human') | first | regex_replace('used_memory_human:','') }}"
+
+    - name: Gather all node facts on node 1
+      set_fact:
+        all_node_facts: "{{ ansible_play_hosts | map('extract', hostvars, 'node_fact') | list }}"
+      run_once: true
+      delegate_to: redis-node-1
+      delegate_facts: false
+
+    - name: Render status report
+      template:
+        src: status_report.j2
+        dest: /tmp/status_report.txt
+      run_once: true
+      delegate_to: redis-node-1
+
+    - name: Fetch rendered report
+      fetch:
+        src: /tmp/status_report.txt
+        dest: /tmp/status_report.txt
+        flat: yes
+      run_once: true
+      delegate_to: redis-node-1
+
+    - name: Display status report
+      debug:
+        msg: "{{ lookup('file', '/tmp/status_report.txt').split('\n') }}"
+      run_once: true

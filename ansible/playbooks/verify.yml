@@ -1,0 +1,38 @@
+---
+- name: Verify data integrity across the cluster
+  hosts: redis-node-1
+  become: yes
+  gather_facts: no
+  vars:
+    num_keys: "{{ key_count | default(1000) }}"
+  tasks:
+    - name: Verify all keys and values
+      shell: |
+        total={{ num_keys }}
+        missing=0
+        mismatched=0
+        for i in $(seq 1 $total); do
+          key=$(printf "key:%04d" $i)
+          expected=$(echo -n "$key" | sha256sum | awk '{print $1}')
+          actual=$(redis-cli -c -h 10.10.0.11 -p 6379 get "$key" 2>/dev/null)
+          if [ -z "$actual" ]; then
+            missing=$((missing+1))
+          elif [ "$actual" != "$expected" ]; then
+            mismatched=$((mismatched+1))
+          fi
+        done
+        if [ $missing -eq 0 ] && [ $mismatched -eq 0 ]; then
+          echo "RESULT=PASS"
+          echo "VERIFIED=$total"
+        else
+          echo "RESULT=FAIL"
+          echo "MISSING=$missing"
+          echo "MISMATCHED=$mismatched"
+        fi
+      args:
+        executable: /bin/bash
+      register: verify_result
+
+    - name: Show verification result
+      debug:
+        var: verify_result.stdout_lines

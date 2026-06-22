@@ -1,0 +1,5 @@
+redis_version: "5:7.0.15-1ubuntu0.24.04.4"
+redis_port: 6379
+redis_bind: "0.0.0.0"
+redis_cluster_node_timeout: 5000
+

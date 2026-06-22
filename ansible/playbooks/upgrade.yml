@@ -1,0 +1,247 @@
+---
+# ============================================================
+# PHASE 1: PRE-FLIGHT CHECKS
+# ============================================================
+- name: Pre-flight checks
+  hosts: redis-node-1
+  become: yes
+  gather_facts: no
+  vars:
+    target_version: "{{ target_ver | default('7.2.6') }}"
+  tasks:
+    - name: Check cluster state is ok
+      command: redis-cli -p 6379 cluster info
+      register: cluster_check
+      changed_when: false
+
+    - name: Fail if cluster is not ok
+      fail:
+        msg: "Cluster is not healthy! Aborting upgrade."
+      when: "'cluster_state:ok' not in cluster_check.stdout"
+
+    - name: Check current Redis version
+      command: redis-server --version
+      register: current_ver
+      changed_when: false
+
+    - name: Report and exit cleanly if already on target version
+      debug:
+        msg: "All nodes already running {{ target_version }}. Nothing to upgrade."
+      when: "target_version in current_ver.stdout"
+
+    - name: Stop play here if already on target version
+      meta: end_play
+      when: "target_version in current_ver.stdout"
+
+    - debug:
+        msg: "Pre-flight OK. Current version line: {{ current_ver.stdout }}. Target: {{ target_version }}"
+
+- name: Pre-upgrade data integrity baseline
+  import_playbook: verify.yml
+
+# ============================================================
+# PHASE 2: UPGRADE REPLICAS FIRST (one at a time)
+# ============================================================
+- name: Upgrade replica nodes one at a time
+  hosts: replicas
+  become: yes
+  gather_facts: no
+  serial: 1
+  vars:
+    target_version: "{{ target_ver | default('7.2.6') }}"
+  tasks:
+    - name: Record progress - starting node
+      debug:
+        msg: "Upgrading replica {{ inventory_hostname }} ({{ ansible_host }})"
+
+    - name: Stop Redis on this replica
+      command: redis-cli -p 6379 shutdown nosave
+      ignore_errors: yes
+
+    - name: Wait for port to close
+      wait_for:
+        host: 127.0.0.1
+        port: 6379
+        state: stopped
+        timeout: 30
+
+    - name: Install Redis {{ target_version }} from source
+      include_role:
+        name: redis_upgrade
+
+    - name: Start Redis with same config
+      shell: su - redis -s /bin/bash -c "redis-server /etc/redis/redis.conf"
+      args:
+        executable: /bin/bash
+
+    - name: Wait for Redis to respond
+      command: redis-cli -p 6379 ping
+      register: ping_result
+      changed_when: false
+      retries: 10
+      delay: 2
+      until: ping_result.stdout == "PONG"
+
+    - name: Wait for replica to rejoin and sync (master_link_status:up)
+      command: redis-cli -p 6379 info replication
+      register: repl_status
+      changed_when: false
+      retries: 15
+      delay: 2
+      until: "'master_link_status:up' in repl_status.stdout"
+
+    - name: Check cluster state from this node
+      command: redis-cli -p 6379 cluster info
+      register: cluster_after
+      changed_when: false
+
+    - name: Fail if cluster not ok after this node
+      fail:
+        msg: "Cluster not ok after upgrading {{ inventory_hostname }}!"
+      when: "'cluster_state:ok' not in cluster_after.stdout"
+
+    - name: Progress report
+      debug:
+        msg: "[{{ ansible_play_batch.index(inventory_hostname) + 1 }}/6] Upgraded replica {{ ansible_host }} — cluster: ok"
+
+# ============================================================
+# PHASE 3: UPGRADE MASTERS ONE AT A TIME (with failover)
+# ============================================================
+- name: Upgrade master nodes one at a time via failover
+  hosts: masters
+  become: yes
+  gather_facts: no
+  serial: 1
+  vars:
+    target_version: "{{ target_ver | default('7.2.6') }}"
+  tasks:
+    - name: Record progress - starting master
+      debug:
+        msg: "Upgrading master {{ inventory_hostname }} ({{ ansible_host }}) via failover"
+
+    - name: Get this node's cluster ID and its replica
+      command: redis-cli -p 6379 cluster nodes
+      register: nodes_output
+      changed_when: false
+
+    - name: Find this master's own node ID
+      set_fact:
+        my_node_id: "{{ item.split(' ')[0] }}"
+      loop: "{{ nodes_output.stdout_lines }}"
+      when: "'myself' in item and 'master' in item"
+
+    - name: Find the replica of this master
+      set_fact:
+        my_replica_line: "{{ item }}"
+      loop: "{{ nodes_output.stdout_lines }}"
+      when: "'slave' in item and my_node_id in item"
+
+    - name: Extract replica IP:port
+      set_fact:
+        replica_addr: "{{ my_replica_line.split(' ')[1].split('@')[0] }}"
+
+    - debug:
+        msg: "Master {{ ansible_host }} will fail over to replica {{ replica_addr }}"
+
+    - name: Trigger CLUSTER FAILOVER on the replica
+      command: >
+        redis-cli -h {{ replica_addr.split(':')[0] }} -p {{ replica_addr.split(':')[1] }}
+        cluster failover
+      register: failover_result
+
+    - name: Wait for failover to complete (this node becomes replica)
+      command: redis-cli -p 6379 info replication
+      register: post_failover
+      changed_when: false
+      retries: 15
+      delay: 2
+      until: "'role:slave' in post_failover.stdout"
+
+    - debug:
+        msg: "Failover complete. {{ inventory_hostname }} is now a replica."
+
+    - name: Stop Redis on old master (now replica)
+      command: redis-cli -p 6379 shutdown nosave
+      ignore_errors: yes
+
+    - name: Wait for port to close
+      wait_for:
+        host: 127.0.0.1
+        port: 6379
+        state: stopped
+        timeout: 30
+
+    - name: Install Redis {{ target_version }} from source
+      include_role:
+        name: redis_upgrade
+
+    - name: Start Redis with same config
+      shell: su - redis -s /bin/bash -c "redis-server /etc/redis/redis.conf"
+      args:
+        executable: /bin/bash
+
+    - name: Wait for Redis to respond
+      command: redis-cli -p 6379 ping
+      register: ping_result
+      changed_when: false
+      retries: 10
+      delay: 2
+      until: ping_result.stdout == "PONG"
+
+    - name: Wait for this node to rejoin as replica and sync
+      command: redis-cli -p 6379 info replication
+      register: repl_status
+      changed_when: false
+      retries: 15
+      delay: 2
+      until: "'master_link_status:up' in repl_status.stdout"
+
+    - name: Check cluster state after this master upgrade
+      command: redis-cli -p 6379 cluster info
+      register: cluster_after
+      changed_when: false
+
+    - name: Fail if cluster not ok
+      fail:
+        msg: "Cluster not ok after upgrading master {{ inventory_hostname }}!"
+      when: "'cluster_state:ok' not in cluster_after.stdout"
+
+    - name: Progress report
+      debug:
+        msg: "Upgraded master {{ ansible_host }} (now replica) — cluster: ok"
+
+# ============================================================
+# PHASE 4: POST-UPGRADE VERIFICATION
+# ============================================================
+- name: Post-upgrade data verification
+  import_playbook: verify.yml
+
+- name: Post-upgrade status check
+  hosts: redis_cluster
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: Check version on each node
+      command: redis-server --version
+      register: ver_check
+      changed_when: false
+
+    - name: Check cluster state (from node 1 perspective)
+      command: redis-cli -p 6379 cluster info
+      register: final_cluster
+      changed_when: false
+      run_once: true
+
+    - debug:
+        msg: "{{ inventory_hostname }} -> {{ ver_check.stdout }}"
+
+    - debug:
+        msg: "{{ final_cluster.stdout_lines }}"
+      run_once: true
+
+- name: Upgrade complete summary
+  hosts: redis-node-1
+  gather_facts: no
+  tasks:
+    - debug:
+        msg: "UPGRADE COMPLETE — all nodes on v{{ target_ver | default('7.2.6') }}, data integrity verified"

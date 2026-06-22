@@ -1,0 +1,166 @@
+#!/bin/bash
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ANSIBLE_DIR="$SCRIPT_DIR/ansible"
+
+log_action() {
+  local action="$1"
+  local result="$2"
+  local timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  mkdir -p "$SCRIPT_DIR/logs"
+  printf '{"timestamp":"%s","action":"%s","result":"%s"}\n' \
+    "$timestamp" "$action" "$result" >> "$SCRIPT_DIR/logs/cluster.log"
+}
+
+check_prereqs() {
+  local missing=0
+
+  if command -v podman &> /dev/null; then
+    RUNTIME="podman"
+    RUNTIME_VERSION=$(podman --version | awk '{print $3}')
+    echo "✓ Podman $RUNTIME_VERSION found"
+  elif command -v docker &> /dev/null; then
+    RUNTIME="docker"
+    RUNTIME_VERSION=$(docker --version | awk '{print $3}' | tr -d ',')
+    echo "✓ Docker $RUNTIME_VERSION found"
+  else
+    echo "✗ Container runtime not found (Docker or Podman)"
+    echo "  Install Podman: https://podman.io/docs/installation"
+    echo "  Install Docker: https://docs.docker.com/engine/install/"
+    missing=1
+  fi
+
+  if command -v ansible-playbook &> /dev/null; then
+    ANSIBLE_VERSION=$(ansible-playbook --version | head -1 | grep -oP '\d+\.\d+(\.\d+)?' | head -1)
+    echo "✓ Ansible $ANSIBLE_VERSION found"
+  else
+    echo "✗ Ansible not found"
+    echo "  Install: pip install ansible (or use your OS package manager)"
+    missing=1
+  fi
+
+  if [ $missing -eq 1 ]; then
+    echo ""
+    echo "Please install the missing dependencies and retry."
+    exit 1
+  fi
+
+  echo "Proceeding..."
+  echo ""
+}
+
+cmd_provision() {
+  echo "=== Provisioning Redis Cluster ==="
+  cd "$ANSIBLE_DIR" && ansible-playbook playbooks/provision.yml
+  local rc=$?
+  log_action "provision" "$([ $rc -eq 0 ] && echo success || echo failure)"
+  return $rc
+}
+
+cmd_status() {
+  echo "=== Redis Cluster Status ==="
+  cd "$ANSIBLE_DIR" && ansible-playbook playbooks/status.yml
+  local rc=$?
+  log_action "status" "$([ $rc -eq 0 ] && echo success || echo failure)"
+  return $rc
+}
+
+cmd_data_seed() {
+  local keys=1000
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keys) keys="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  echo "=== Seeding $keys keys into Redis Cluster ==="
+  cd "$ANSIBLE_DIR" && ansible-playbook playbooks/seed.yml -e "key_count=$keys"
+  local rc=$?
+  log_action "data_seed" "$([ $rc -eq 0 ] && echo success || echo failure)"
+  return $rc
+}
+
+
+cmd_data_verify() {
+  local keys=1000
+  local full=false
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keys) keys="$2"; shift 2 ;;
+      --full) full=true; shift ;;
+      *) shift ;;
+    esac
+  done
+  if [ "$full" = true ]; then
+    echo "=== Full Cluster Verification ==="
+    cd "$ANSIBLE_DIR" && ansible-playbook playbooks/verify_full.yml
+    local rc=$?
+    log_action "verify_full" "$([ $rc -eq 0 ] && echo success || echo failure)"
+  else
+    echo "=== Verifying data integrity ($keys keys) ==="
+    cd "$ANSIBLE_DIR" && ansible-playbook playbooks/verify.yml -e "key_count=$keys"
+    local rc=$?
+    log_action "data_verify" "$([ $rc -eq 0 ] && echo success || echo failure)"
+  fi
+  return $rc
+}
+
+cmd_upgrade() {
+  local target=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --target-version) target="$2"; shift 2 ;;
+      --strategy) shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  echo "=== Rolling Upgrade to Redis $target ==="
+
+  local current_ver
+  current_ver=$(ssh -i ~/.ssh/redis_cluster_key -p 2221 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null ansible@localhost "redis-server --version" 2>/dev/null)
+
+  if [[ "$current_ver" == *"$target"* ]]; then
+    echo "All nodes already running $target. Nothing to upgrade."
+    log_action "upgrade" "skipped_already_current"
+    return 0
+  fi
+
+  cd "$ANSIBLE_DIR" && ansible-playbook playbooks/upgrade.yml -e "target_ver=$target"
+  local rc=$?
+  log_action "upgrade" "$([ $rc -eq 0 ] && echo success || echo failure)"
+  return $rc
+}
+
+
+check_prereqs
+
+case "$1" in
+  provision)
+    shift
+    cmd_provision "$@"
+    ;;
+  status)
+    cmd_status
+    ;;
+  data)
+    case "$2" in
+      seed) shift 2; cmd_data_seed "$@" ;;
+      verify) shift 2; cmd_data_verify "$@" ;;
+      *) echo "Usage: redis-tool data {seed|verify} [--keys N]"; exit 1 ;;
+    esac
+    ;;
+  upgrade)
+    shift
+    cmd_upgrade "$@"
+    ;;
+  verify)
+    shift
+    cmd_data_verify --full "$@"
+    ;;
+  *)
+    echo "Usage: redis-tool {provision|status|data seed|data verify} [options]"
+    exit 1
+    ;;
+esac
+

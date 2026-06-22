@@ -1,0 +1,47 @@
+---
+- name: Seed Redis Cluster with deterministic key-value pairs
+  hosts: redis-node-1
+  become: yes
+  gather_facts: no
+  vars:
+    num_keys: "{{ key_count | default(1000) }}"
+  tasks:
+    - name: Generate and insert keys via redis-cli cluster mode
+      shell: |
+        success=0
+        fail=0
+        for i in $(seq 1 {{ num_keys }}); do
+          key=$(printf "key:%04d" $i)
+          value=$(echo -n "$key" | sha256sum | awk '{print $1}')
+          redis-cli -c -h 10.10.0.11 -p 6379 set "$key" "$value" > /dev/null 2>&1
+          if [ $? -eq 0 ]; then
+            success=$((success+1))
+          else
+            fail=$((fail+1))
+          fi
+        done
+        echo "INSERTED=$success"
+        echo "FAILED=$fail"
+      args:
+        executable: /bin/bash
+      register: seed_result
+
+    - name: Show seed result
+      debug:
+        var: seed_result.stdout_lines
+
+    - name: Get distribution across masters
+      command: redis-cli -h {{ item }} -p 6379 dbsize
+      register: dist
+      loop:
+        - 10.10.0.11
+        - 10.10.0.12
+        - 10.10.0.13
+      changed_when: false
+
+    - name: Show key distribution per master
+      debug:
+        msg: "{{ item.item }} -> {{ item.stdout }} keys"
+      loop: "{{ dist.results }}"
+      loop_control:
+        label: "{{item.item}}"

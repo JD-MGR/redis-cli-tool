@@ -1,0 +1,39 @@
+- name: Install build dependencies
+  apt:
+    name:
+      - build-essential
+      - tcl
+      - wget
+    state: present
+    update_cache: yes
+
+- name: Download Redis {{ target_version }} source
+  get_url:
+    url: "https://download.redis.io/releases/redis-{{ target_version }}.tar.gz"
+    dest: "/tmp/redis-{{ target_version }}.tar.gz"
+
+- name: Extract source
+  unarchive:
+    src: "/tmp/redis-{{ target_version }}.tar.gz"
+    dest: /tmp
+    remote_src: yes
+
+- name: Build Redis {{ target_version }}
+  command: make -j2
+  args:
+    chdir: "/tmp/redis-{{ target_version }}"
+    creates: "/tmp/redis-{{ target_version }}/src/redis-server"
+
+- name: Install Redis {{ target_version }} binaries
+  command: make install
+  args:
+    chdir: "/tmp/redis-{{ target_version }}"
+
+- name: Verify installed version
+  command: redis-server --version
+  register: installed_version
+  changed_when: false
+
+- name: Show installed version
+  debug:
+    var: installed_version.stdout

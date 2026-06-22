@@ -1,0 +1,49 @@
+- name: Update apt cache
+  apt:
+    update_cache: yes
+
+- name: Install Redis {{ redis_version }}
+  apt:
+    name: "redis-server={{ redis_version }}"
+    state: present
+
+- name: Ensure redis data directory exists
+  file:
+    path: /var/lib/redis
+    state: directory
+    owner: redis
+    group: redis
+    mode: '0755'
+
+- name: Deploy redis.conf
+  template:
+    src: redis.conf.j2
+    dest: /etc/redis/redis.conf
+    owner: redis
+    group: redis
+    mode: '0640'
+
+- name: Stop Redis if running
+  shell: redis-cli -p {{ redis_port }} shutdown nosave 2>/dev/null || true
+  args:
+    executable: /bin/bash
+  changed_when: false
+  failed_when: false
+
+- name: Wait a moment for shutdown
+  pause:
+    seconds: 1
+
+- name: Start Redis server
+  shell: su - redis -s /bin/bash -c "redis-server /etc/redis/redis.conf"
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Wait for Redis to respond
+  command: redis-cli -p {{ redis_port }} ping
+  register: redis_ping2
+  changed_when: false
+  retries: 5
+  delay: 2
+  until: redis_ping2.stdout == "PONG"

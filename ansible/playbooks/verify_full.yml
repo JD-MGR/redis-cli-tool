@@ -1,0 +1,117 @@
+---
+- name: Full cluster verification
+  hosts: redis-node-1
+  become: yes
+  gather_facts: no
+  tasks:
+    - name: 1. Data integrity check
+      shell: |
+        total=1000
+        missing=0
+        mismatched=0
+        for i in $(seq 1 $total); do
+          key=$(printf "key:%04d" $i)
+          expected=$(echo -n "$key" | sha256sum | awk '{print $1}')
+          actual=$(redis-cli -c -h 10.10.0.11 -p 6379 get "$key" 2>/dev/null)
+          if [ -z "$actual" ]; then
+            missing=$((missing+1))
+          elif [ "$actual" != "$expected" ]; then
+            mismatched=$((mismatched+1))
+          fi
+        done
+        if [ $missing -eq 0 ] && [ $mismatched -eq 0 ]; then
+          echo "PASS"
+        else
+          echo "FAIL (missing=$missing mismatched=$mismatched)"
+        fi
+      args:
+        executable: /bin/bash
+      register: data_check
+      changed_when: false
+
+    - name: 2. Version consistency check
+      shell: |
+        versions=""
+        for host in 10.10.0.11 10.10.0.12 10.10.0.13 10.10.0.14 10.10.0.15 10.10.0.16; do
+          v=$(redis-cli -h $host -p 6379 info server | grep redis_version | cut -d: -f2 | tr -d '\r')
+          versions="$versions $v"
+        done
+        unique=$(echo $versions | tr ' ' '\n' | sort -u | wc -l)
+        if [ "$unique" -eq 1 ]; then
+          echo "PASS (all nodes on $(echo $versions | awk '{print $1}'))"
+        else
+          echo "FAIL (versions differ: $versions)"
+        fi
+      args:
+        executable: /bin/bash
+      register: version_check
+      changed_when: false
+
+    - name: 3. Topology health check
+      shell: |
+        info=$(redis-cli -p 6379 cluster info)
+        slots=$(echo "$info" | grep cluster_slots_assigned | cut -d: -f2 | tr -d '\r')
+        nodes=$(redis-cli -p 6379 cluster nodes)
+        master_ids=$(echo "$nodes" | grep master | awk '{print $1}')
+        masters_with_replicas=0
+        for mid in $master_ids; do
+          count=$(echo "$nodes" | grep "slave $mid" | wc -l)
+          if [ "$count" -ge 1 ]; then
+            masters_with_replicas=$((masters_with_replicas+1))
+          fi
+        done
+        total_masters=$(echo "$master_ids" | wc -l)
+        if [ "$slots" -eq 16384 ] && [ "$masters_with_replicas" -eq "$total_masters" ]; then
+          echo "PASS (16384/16384 slots, $masters_with_replicas/$total_masters masters have replicas)"
+        else
+          echo "FAIL (slots=$slots, masters_with_replicas=$masters_with_replicas/$total_masters)"
+        fi
+      args:
+        executable: /bin/bash
+      register: topology_check
+      changed_when: false
+
+    - name: 4. Cluster state check
+      command: redis-cli -p 6379 cluster info
+      register: cluster_state_raw
+      changed_when: false
+
+    - name: Extract cluster state
+      set_fact:
+        cluster_state_check: "{{ 'PASS (cluster_state:ok)' if 'cluster_state:ok' in cluster_state_raw.stdout else 'FAIL (cluster not ok)' }}"
+
+    - name: 5. Replication lag check
+      shell: |
+        nodes=$(redis-cli -p 6379 cluster nodes)
+        replica_ips=$(echo "$nodes" | grep slave | awk '{print $2}' | cut -d@ -f1 | cut -d: -f1)
+        fail=0
+        total=0
+        for host in $replica_ips; do
+          total=$((total+1))
+          status=$(redis-cli -h $host -p 6379 info replication | grep master_link_status | cut -d: -f2 | tr -d '\r')
+          if [ "$status" != "up" ]; then
+            fail=$((fail+1))
+          fi
+        done
+        if [ "$fail" -eq 0 ]; then
+          echo "PASS (all $total replicas master_link_status:up)"
+        else
+          echo "FAIL ($fail/$total replicas not synced)"
+        fi
+      args:
+        executable: /bin/bash
+      register: replication_check
+      changed_when: false
+
+    - name: Display full verification summary
+      debug:
+        msg:
+          - "===================================="
+          - "FULL CLUSTER VERIFICATION SUMMARY"
+          - "===================================="
+          - "1. Data Integrity:      {{ data_check.stdout }}"
+          - "2. Version Consistency: {{ version_check.stdout }}"
+          - "3. Topology Health:     {{ topology_check.stdout }}"
+          - "4. Cluster State:       {{ cluster_state_check }}"
+          - "5. Replication Lag:     {{ replication_check.stdout }}"
+          - "===================================="

@@ -1,0 +1,12 @@
+bind {{ redis_bind }}
+port {{ redis_port }}
+protected-mode no
+daemonize yes
+supervised no
+
+cluster-enabled yes
+cluster-config-file nodes-{{ inventory_hostname }}.conf
+cluster-node-timeout {{ redis_cluster_node_timeout }}
+
+appendonly yes
+dir /var/lib/redis

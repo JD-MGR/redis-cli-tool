@@ -1,0 +1,7 @@
+- name: restart redis
+  shell: |
+    redis-cli -p {{ redis_port }} shutdown nosave 2>/dev/null || true
+    sleep 1
+    su - redis -s /bin/bash -c "redis-server /etc/redis/redis.conf"
+  args:
+    executable: /bin/bash
